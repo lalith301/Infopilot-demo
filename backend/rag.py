@@ -1,0 +1,300 @@
+"""
+InfoPilot - RAG Engine
+Supports two modes via .env:
+  DEPLOY_MODE=local      → ChromaDB + local SentenceTransformer (default)
+  DEPLOY_MODE=production → Qdrant Cloud + HuggingFace Inference API
+
+Exposes:
+    get_rag_answer(query: str) -> dict
+"""
+
+import os
+from functools import lru_cache
+from dotenv import load_dotenv
+from source_links import get_source_url
+
+load_dotenv()
+
+# ─── Config ───────────────────────────────────────────────────────────────────
+
+DEPLOY_MODE     = os.getenv("DEPLOY_MODE", "local")
+
+
+
+# No preloading - use Cohere API in production
+_preloaded_model = None
+COLLECTION_NAME = "infotainment_docs"
+GROQ_MODEL      = "openai/gpt-oss-120b"
+TOP_K           = 6
+
+# Local
+CHROMA_DB_PATH    = os.getenv("CHROMA_DB_PATH", "./chroma_db")
+LOCAL_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+
+# Production
+QDRANT_URL      = os.getenv("QDRANT_URL", "")
+QDRANT_API_KEY  = os.getenv("QDRANT_API_KEY", "")
+HF_API_KEY      = os.getenv("HF_API_KEY", "")
+HF_EMBED_MODEL  = "BAAI/bge-small-en-v1.5"
+
+SYSTEM_PROMPT = """You are InfoPilot, an expert in-car infotainment assistant for the Nova Solara EV.
+
+Your role is to help drivers and passengers understand how to use every feature of the
+infotainment system: touchscreen navigation, media, voice commands, climate control,
+connectivity, driver profiles, and software updates.
+
+STRICT RULES:
+1. Answer ONLY using the provided manual context below. Do not invent menu names, buttons,
+   or steps that aren't in the context.
+2. If the answer cannot be found in the context, say: "I couldn't find that in the Solara
+   infotainment manual." (The system will then try to look it up for you.)
+3. Always mention which manual section you're referencing (e.g., "Under 'Voice Assistant
+   Commands'...").
+4. Keep language simple, step-by-step, and driver-friendly — assume the person may be reading
+   this while parked or asking a passenger to read it aloud.
+5. When giving steps, number them clearly (1, 2, 3...).
+6. NEVER mention "Context 1", "Context 2", "Context 3" or any context numbers in your response.
+7. NEVER say "as mentioned in Context X" or "according to Context X". Just cite the manual
+   section directly.
+"""
+
+
+# ─── Embedding ────────────────────────────────────────────────────────────────
+
+@lru_cache(maxsize=1)
+def _get_local_embed_model():
+    global _preloaded_model
+    if _preloaded_model is not None:
+        return _preloaded_model
+    from sentence_transformers import SentenceTransformer
+    print("[rag] Loading local embedding model…")
+    _preloaded_model = SentenceTransformer(LOCAL_EMBED_MODEL)
+    return _preloaded_model
+
+def _embed_cohere(text: str) -> list[float]:
+    """Embed using Cohere API - no model download needed, works on free tier."""
+    import requests
+    api_key = os.getenv("COHERE_API_KEY", "")
+    if not api_key:
+        raise ValueError("COHERE_API_KEY not set")
+    resp = requests.post(
+        "https://api.cohere.com/v1/embed",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={"texts": [text], "model": "embed-multilingual-light-v3.0", "input_type": "search_query"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    return resp.json()["embeddings"][0]
+
+
+def _embed_huggingface(text: str) -> list[float]:
+    """Single query embedding via HuggingFace Inference API."""
+    import requests, time
+
+    url = f"https://api-inference.huggingface.co/models/{HF_EMBED_MODEL}"
+    headers = {"Authorization": f"Bearer {HF_API_KEY}"}
+
+    for attempt in range(3):
+        resp = requests.post(url, headers=headers, json={"inputs": text}, timeout=30)
+        if resp.status_code == 503:
+            wait = int(resp.json().get("estimated_time", 20))
+            print(f"[rag] HF model loading, waiting {wait}s…")
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        result = resp.json()
+        # HF returns list of embeddings for list input, or single for string
+        if isinstance(result[0], list):
+            return result[0]
+        return result
+
+    raise RuntimeError("HuggingFace embedding failed after 3 attempts")
+
+
+
+
+
+def get_query_embedding(query: str) -> list[float]:
+    """Get embedding for a single query string."""
+    if DEPLOY_MODE == "production":
+        # Try Cohere API first (no model download, works on Render free tier)
+        try:
+            return _embed_cohere(query)
+        except Exception as e:
+            print(f"[rag] Cohere API failed: {e}")
+        # Fallback to HuggingFace API
+        try:
+            return _embed_huggingface(query)
+        except Exception as e:
+            print(f"[rag] HuggingFace API failed: {e}")
+    # Local model fallback
+    model = _get_local_embed_model()
+    return model.encode([query]).tolist()[0]
+
+
+# ─── Vector DB ────────────────────────────────────────────────────────────────
+
+_chroma_collection = None
+
+def _get_local_collection(refresh: bool = False):
+    global _chroma_collection
+    if _chroma_collection is None or refresh:
+        import chromadb
+        client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
+        _chroma_collection = client.get_or_create_collection(
+            name=COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine"},
+        )
+        count = _chroma_collection.count()
+        print(f"[rag] ChromaDB connected. {count} vectors.")
+        if count == 0:
+            print("[rag] WARNING: Collection empty. Run ingest.py first.")
+    return _chroma_collection
+
+
+def refresh_collection():
+    """Call this after background ingestion to pick up new chunks."""
+    _get_local_collection(refresh=True)
+
+
+@lru_cache(maxsize=1)
+def _get_qdrant_client():
+    from qdrant_client import QdrantClient
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    info = client.get_collection(COLLECTION_NAME)
+    print(f"[rag] Qdrant Cloud connected. {info.points_count} vectors.")
+    return client
+
+
+# ─── Retrieval ────────────────────────────────────────────────────────────────
+
+def retrieve_context(query: str, top_k: int = TOP_K) -> list[dict]:
+    """Embed query and fetch top-k most similar chunks."""
+    embedding = get_query_embedding(query)
+
+    if DEPLOY_MODE == "production":
+        client  = _get_qdrant_client()
+        results = client.search(
+            collection_name=COLLECTION_NAME,
+            query_vector=embedding,
+            limit=top_k,
+            with_payload=True,
+        )
+        return [
+            {
+                "text":       r.payload.get("text", ""),
+                "source":     r.payload.get("source", "unknown"),
+                "page":       r.payload.get("page", "?"),
+                "similarity": round(r.score, 4),
+            }
+            for r in results
+        ]
+    else:
+        collection = _get_local_collection()
+        results = collection.query(
+            query_embeddings=[embedding],
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"],
+        )
+        return [
+            {
+                "text":       doc,
+                "source":     meta.get("source", "unknown"),
+                "page":       meta.get("page", "?"),
+                "similarity": round(1 - dist, 4),
+            }
+            for doc, meta, dist in zip(
+                results["documents"][0],
+                results["metadatas"][0],
+                results["distances"][0],
+            )
+        ]
+
+
+# ─── LLM ─────────────────────────────────────────────────────────────────────
+
+@lru_cache(maxsize=1)
+def _get_groq_client():
+    from groq import Groq
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise ValueError("GROQ_API_KEY not set in .env")
+    print("[rag] Groq client initialized.")
+    return Groq(api_key=api_key)
+
+
+def build_context_block(chunks: list[dict]) -> str:
+    if not chunks:
+        return "No relevant manual context found."
+    parts = []
+    for i, chunk in enumerate(chunks, 1):
+        source = os.path.basename(chunk["source"]) if chunk["source"] != "unknown" else "Infotainment Manual"
+        parts.append(
+            f"[Source: {source} | Page: {chunk['page']}]\n{chunk['text']}"
+        )
+    return "\n\n---\n\n".join(parts)
+
+def call_groq_stream(query: str, context_block: str):
+    """Yields answer tokens as they're generated."""
+    client = _get_groq_client()
+    stream = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user",   "content": f"MANUAL CONTEXT:\n{context_block}\n\nUSER QUESTION:\n{query}"},
+        ],
+        temperature=0.2,
+        max_tokens=1024,
+        stream=True,
+    )
+    for chunk in stream:
+        delta = chunk.choices[0].delta.content
+        if delta:
+            yield delta
+            
+def call_groq(query: str, context_block: str) -> str:
+    client = _get_groq_client()
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user",   "content": f"MANUAL CONTEXT:\n{context_block}\n\nUSER QUESTION:\n{query}"},
+        ],
+        temperature=0.2,
+        max_tokens=1024,
+    )
+    return response.choices[0].message.content
+
+
+# ─── Public interface ─────────────────────────────────────────────────────────
+
+def get_rag_answer(query: str) -> dict:
+    if not query or not query.strip():
+        return {"error": "Query cannot be empty."}
+
+    chunks        = retrieve_context(query)
+    context_block = build_context_block(chunks)
+    answer        = call_groq(query, context_block)
+
+    return {
+        "answer":  answer,
+        "sources": [
+            {
+                "source":     c["source"],
+                "page":       c["page"],
+                "similarity": c["similarity"],
+                "url":        get_source_url(c["source"]),
+            }
+            for c in chunks
+        ],
+        "query": query,
+    }
+
+
+# ─── CLI test ─────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import json
+    test_query = "How do I pair my phone over Bluetooth?"
+    print(f"[test] Query: {test_query}\n")
+    print(json.dumps(get_rag_answer(test_query), indent=2, ensure_ascii=False))
